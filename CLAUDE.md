@@ -165,6 +165,16 @@ deliberately NO delete tool. Tools reuse `validateMeetingPayload()` from
 `lib/meetings.js`, so MCP and the web editor enforce identical rules.
 `saveMeeting()` returns false (writes nothing) when `public_meeting_<id>`
 belongs to someone else — same guard as `POST /meeting/:id`; always check it.
+Monitoring (`lib/mcpLog.js`): every `/mcp` request, token create/revoke and
+tokens-page view emits one JSON line on stdout (`"tag":"mcp"`) and bumps
+daily Redis counters (`mcp_stats:<day>` hash + `mcp_stats_users:<day>`
+HyperLogLog, 90-day TTL), readable at `GET /mcp/stats?days=N` by emails in
+`MCP_ADMIN_EMAILS` (404 for everyone else). With `GA_API_SECRET` set, authenticated
+activity also goes to GA4 via the Measurement Protocol (`mcp_connect`,
+`mcp_tool_call`, `mcp_token_created`, `mcp_token_revoked`; client_id is a
+hash of the email). Never log secrets, emails, token
+names or tool arguments; register tools through the `tool()` wrapper in
+`registerTools` so outcomes are counted.
 `/mcp/*` sends `X-Robots-Tag: noindex` and is disallowed in robots.txt; it
 is not an SEO page, so it stays out of the sitemap and footer nav.
 `views/mcp_tokens.ejs` copy targets non-technical users ("Connect your AI

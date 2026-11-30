@@ -46,6 +46,11 @@ const {
 } = require('../lib/meetings');
 const { createToken, verifyToken, listTokens, revokeToken, ALLOWED_TTL_DAYS } = require('../lib/mcpTokens');
 const { requireAuth, getUserEmail } = require('../config/auth');
+const { logEvent, bump, sendGa, readStats, summarizeRpc, methodCounter, userHash, cleanLabel } = require('../lib/mcpLog');
+
+// Who may read GET /mcp/stats: comma-separated emails in MCP_ADMIN_EMAILS.
+const ADMIN_EMAILS = (process.env.MCP_ADMIN_EMAILS || '')
+  .split(',').map(e => e.trim().toLowerCase()).filter(Boolean);
 
 const PUBLIC_BASE_URL = (process.env.PUBLIC_BASE_URL || 'https://agendaclock.com').replace(/\/$/, '');
 
@@ -76,8 +81,21 @@ const TOPIC_SHAPE = z.object({
   duration_minutes: z.number().int().min(1).max(480)
 });
 
-function registerTools(server, ownerEmail) {
-  server.tool(
+function registerTools(server, ownerEmail, onToolResult) {
+  // Every tool goes through this wrapper so monitoring sees its outcome
+  // (ok / error / threw) without each handler having to report it.
+  const tool = (name, description, shape, handler) => server.tool(name, description, shape, async (args) => {
+    try {
+      const result = await handler(args);
+      onToolResult(name, result && result.isError ? 'error' : 'ok');
+      return result;
+    } catch (err) {
+      onToolResult(name, 'threw');
+      throw err;
+    }
+  });
+
+  tool(
     'list_timelines',
     'List the meeting timelines you own (newest first is not guaranteed; each entry has meeting_id, title, start_time, timezone, topics and total_minutes).',
     {},
@@ -88,7 +106,7 @@ function registerTools(server, ownerEmail) {
     }
   );
 
-  server.tool(
+  tool(
     'get_timeline',
     'Get one meeting timeline you own, by meeting id. Returns the full agenda (topics with person, topic and duration_minutes).',
     { meeting_id: z.string().min(1).max(32) },
@@ -100,7 +118,7 @@ function registerTools(server, ownerEmail) {
     }
   );
 
-  server.tool(
+  tool(
     'create_timeline',
     'Create a new meeting timeline owned by you. start_time looks like "1:30 PM" or "13:30"; timezone is an IANA name like America/Phoenix. Returns the new meeting id and its URL. You cannot delete timelines through MCP.',
     {
@@ -136,7 +154,7 @@ function registerTools(server, ownerEmail) {
     }
   );
 
-  server.tool(
+  tool(
     'update_timeline',
     'Edit a meeting timeline you own. Only the fields you send change; everything else keeps its stored value. To change the agenda, send the full new topics list. You cannot delete timelines through MCP.',
     {
@@ -180,12 +198,53 @@ function registerTools(server, ownerEmail) {
 
 router.post('/', async (req, res) => {
   let tokenRecord = null;
+  // Monitoring: one log line + counters per request, written when the
+  // response ends (covers 401s, 500s and client disconnects too).
+  const startedAt = Date.now();
+  const rpc = summarizeRpc(req.body);
+  const toolResults = [];
+  let auth = 'missing';
+  res.once('close', () => {
+    const email = tokenRecord ? tokenRecord.email : null;
+    logEvent('request', {
+      status: res.statusCode,
+      ms: Date.now() - startedAt,
+      auth,
+      methods: rpc.methods,
+      tools: rpc.tools,
+      tool_results: toolResults,
+      token: tokenRecord ? tokenRecord.id : undefined,
+      user: email ? userHash(email) : undefined,
+      client: rpc.clientName || undefined,
+      client_version: rpc.clientVersion || undefined,
+      ua: (req.get('user-agent') || '').slice(0, 120),
+      // IP only for failed auth, to spot token guessing.
+      ip: auth === 'ok' ? undefined : (req.get('fly-client-ip') || req.ip)
+    });
+    const counters = ['requests', `auth:${auth}`];
+    if (res.statusCode >= 500) counters.push('status:5xx');
+    if (auth === 'ok') {
+      for (const method of rpc.methods) counters.push(methodCounter(method));
+      for (const r of toolResults) counters.push(`tool:${r.tool}:${r.result}`);
+      if (rpc.clientName) counters.push(`client:${rpc.clientName}`);
+    }
+    bump(client, counters, email);
+    if (auth === 'ok') {
+      const gaEvents = toolResults.map(r => ({ name: 'mcp_tool_call', params: { tool: r.tool, result: r.result } }));
+      if (rpc.methods.includes('initialize')) {
+        gaEvents.push({ name: 'mcp_connect', params: { mcp_client: rpc.clientName || 'unknown', mcp_client_version: rpc.clientVersion } });
+      }
+      sendGa(email, gaEvents);
+    }
+  });
   try {
     await ensureRedisConnection();
     const header = req.get('authorization') || '';
     const match = header.match(/^Bearer\s+(.+)$/i);
     tokenRecord = match ? await verifyToken(client, match[1].trim()) : null;
+    auth = tokenRecord ? 'ok' : (match ? 'invalid' : 'missing');
   } catch (err) {
+    auth = 'error';
     console.error('MCP auth error:', err.message);
     return res.status(500).json({
       jsonrpc: '2.0',
@@ -207,7 +266,7 @@ router.post('/', async (req, res) => {
       { name: 'agendaclock', version: '1.0.0' },
       { capabilities: { tools: {} } }
     );
-    registerTools(server, tokenRecord.email);
+    registerTools(server, tokenRecord.email, (tool, result) => toolResults.push({ tool, result }));
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     // Stateless: one server + transport per request, released when it ends.
     res.on('close', () => {
@@ -236,12 +295,31 @@ router.get('/', (req, res) => {
   });
 });
 
+// --- Usage stats (admins only) ---------------------------------------------
+
+// Daily MCP counters as JSON: /mcp/stats?days=30 (max 90). Anyone not listed
+// in MCP_ADMIN_EMAILS gets a 404, so the route's existence is not advertised.
+router.get('/stats', requireAuth, async (req, res) => {
+  if (!ADMIN_EMAILS.includes(String(getUserEmail(req) || '').toLowerCase())) {
+    return res.status(404).send('Not found');
+  }
+  try {
+    await ensureRedisConnection();
+    res.json({ days: await readStats(client, req.query.days) });
+  } catch (err) {
+    console.error('MCP stats error:', err.message);
+    res.status(500).send('Internal Server Error');
+  }
+});
+
 // --- Token management pages (Google session auth) --------------------------
 
 router.get('/tokens', requireAuth, async (req, res) => {
   try {
     await ensureRedisConnection();
     const tokens = await listTokens(client, getUserEmail(req));
+    logEvent('tokens_page_view', { user: userHash(getUserEmail(req)), active_tokens: tokens.length });
+    bump(client, ['tokens_page_view'], null);
     res.render('mcp_tokens', {
       user: req.user,
       tokens,
@@ -271,6 +349,9 @@ router.post('/tokens', requireAuth, async (req, res) => {
       });
     }
     const created = await createToken(client, getUserEmail(req), name, ttlDays);
+    logEvent('token_created', { user: userHash(getUserEmail(req)), token: created.id, ttl_days: ttlDays });
+    bump(client, ['token_created', `token_created:${ttlDays}d`], null);
+    sendGa(getUserEmail(req), [{ name: 'mcp_token_created', params: { ttl_days: ttlDays } }]);
     const fresh = await listTokens(client, getUserEmail(req));
     res.render('mcp_tokens', {
       user: req.user, tokens: fresh, newToken: created, error: null,
@@ -296,7 +377,12 @@ router.post('/tokens', requireAuth, async (req, res) => {
 router.post('/tokens/:id/revoke', requireAuth, async (req, res) => {
   try {
     await ensureRedisConnection();
-    await revokeToken(client, getUserEmail(req), req.params.id);
+    const revoked = await revokeToken(client, getUserEmail(req), req.params.id);
+    if (revoked) {
+      logEvent('token_revoked', { user: userHash(getUserEmail(req)), token: cleanLabel(req.params.id, 12) });
+      bump(client, ['token_revoked'], null);
+      sendGa(getUserEmail(req), [{ name: 'mcp_token_revoked', params: {} }]);
+    }
   } catch (err) {
     console.error('MCP token revoke error:', err.message);
   }
