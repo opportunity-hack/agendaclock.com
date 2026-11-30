@@ -51,10 +51,34 @@ usable as an OBS video overlay.
   this — do not reorder).
 - **App configuration**: `app.js` — session, passport, routes
 - **Routes**:
-  - `routes/index.js` — homepage (login redirect), SEO landing pages, `/obs-setup` guide
+  - `routes/index.js` — homepage (`views/home.ejs`; signed-in users redirect to `/meeting/`), SEO landing pages, `/obs-setup` guide
   - `routes/meeting.js` — meeting CRUD + view rendering
   - `routes/auth.js` — Google OAuth (/auth/login, /auth/logout, /auth/google/*)
   - `routes/mcp.js` — MCP server (`POST /mcp`, Streamable HTTP, stateless) + token pages (`/mcp/tokens`)
+
+### Homepage (`views/home.ejs` + `public/js/home.js`)
+
+Landing page whose one job is a working timer with no sign-in. The hero
+"console" is a real play/pause agenda timer; the same clock drives the six
+view previews, the OBS overlay sample and the mobile sticky bar. It is a
+stopwatch model, so it does NOT use `MeetingTimeEngine` (saved meetings run on
+a wall-clock start time and have no play button — keep homepage copy honest
+about that). The previews are DOM replicas of the real views: if a view's look
+changes, update its replica in `home.js`/`home.ejs`.
+- Agenda edits persist in localStorage `agendaclock_draft`; after sign-in
+  `create_meeting.js` offers to import it (posted as normal
+  `person`/`topic`/`duration` fields, then the draft is cleared).
+- CSS is inline (LCP: no render-blocking requests); design tokens are the
+  `:root` block. Fonts are self-hosted subsets in `public/fonts/` (Archivo
+  variable wght 400-800 / wdth 100-125, Martian Mono wght 400-800; ASCII +
+  basic punctuation only — re-subset before using other glyphs).
+- Status colors always mean the same thing: orange #FF6600 current, blue
+  #0099CC upcoming, gray #404040 completed; #0047BB is the OBS chroma blue.
+- Keep the title, meta description and SoftwareApplication JSON-LD as is;
+  every landing page (incl. `/de`, `/ja`) must stay linked in the footer.
+- GA events: `try_click`, `demo_start`, `builder_open`, `template_load`,
+  `view_switch`, `signin_click`.
+- `views/login.ejs` is now only the sign-in card for `/auth/login` (noindex).
 
 ### View Modes (`GET /meeting/:id?view=...`)
 
@@ -119,7 +143,7 @@ public) → POST seeds a starter agenda row → redirects into the editor.
   (Bootstrap 4.6.2, jQuery 3.7.1, pinned SortableJS 1.15.6 — keep CDN versions
   pinned and matching)
 - `views/partials/analytics.ejs` — GA snippet for public/SEO pages
-- SEO pages: `login.ejs`, `effective-meetings.ejs`, `obs_setup.ejs`,
+- SEO pages: `home.ejs`, `effective-meetings.ejs`, `obs_setup.ejs`,
   `timed-agenda.ejs`, etc. (`public/sitemap.xml` lists them). All landing pages
   cross-link each other (incl. `/obs-setup` and `/timed-agenda`) in a
   `footer-nav` block — add new pages to every footer + sitemap. Titles are
