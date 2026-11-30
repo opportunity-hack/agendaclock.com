@@ -39,7 +39,9 @@ router.get('/', (req, res) => {
     if (req.isAuthenticated()) {
         res.redirect("/meeting/");
     } else {
-        res.render('login', { error: null });
+        // Landing page with the no-sign-up demo timer. The sign-in card
+        // (views/login.ejs) now only serves /auth/login.
+        res.render('home');
     }
 });
 

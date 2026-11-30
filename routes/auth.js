@@ -48,6 +48,8 @@ router.get('/login', (req, res) => {
   res.render('login', { 
     title: 'Login - AgendaClock',
     error: req.query.error,
+    // Only known codes: never echo arbitrary query text onto the sign-in page
+    message: req.query.message === 'logged_out' ? 'logged_out' : null,
     returnMessage: returnMessage,
     googleAuthUrl: googleAuthUrl
   });

@@ -9,6 +9,48 @@ $(window).on('pageshow', function(){
   }
 });
 
+// An agenda built on the homepage demo (no account, localStorage
+// `agendaclock_draft`, written by home.js) carries into the new meeting: the
+// rows are posted as the same person/topic/duration fields the editor uses, so
+// validateMeetingPayload() applies as usual.
+$(document).ready(function() {
+  var DRAFT_KEY = 'agendaclock_draft';
+  var draft = null;
+  try { draft = JSON.parse(localStorage.getItem(DRAFT_KEY)); } catch (e) { return; }
+  if (!draft || !Array.isArray(draft.topics) || !draft.topics.length) return;
+
+  var forget = function() { try { localStorage.removeItem(DRAFT_KEY); } catch (e) {} };
+  if (Date.now() - (draft.at || 0) > 30 * 24 * 60 * 60 * 1000) { forget(); return; }
+
+  var rows = draft.topics.slice(0, 50).map(function(x, i) {
+    return {
+      person: String(x.p || '').trim(),
+      topic: String(x.t || '').trim() || 'Topic ' + (i + 1),
+      duration: Math.min(480, Math.max(1, parseInt(x.m, 10) || 1))
+    };
+  });
+  var total = rows.reduce(function(sum, r) { return sum + r.duration; }, 0);
+
+  var $check = $('<input type="checkbox" class="custom-control-input" id="useHomeDraft" checked>');
+  var $label = $('<label class="custom-control-label" for="useHomeDraft"></label>').text(
+    'Start with the agenda you built on the homepage (' + rows.length +
+    (rows.length === 1 ? ' topic, ' : ' topics, ') + total + ' min)');
+  $('#homeDraft').append($('<div class="custom-control custom-checkbox"></div>').append($check, $label)).show();
+
+  $('#homeDraft').closest('form').on('submit', function() {
+    if (this.checkValidity && !this.checkValidity()) return;
+    if ($check.prop('checked')) {
+      var $form = $(this);
+      rows.forEach(function(r) {
+        $form.append($('<input type="hidden" name="person">').val(r.person));
+        $form.append($('<input type="hidden" name="topic">').val(r.topic));
+        $form.append($('<input type="hidden" name="duration">').val(r.duration));
+      });
+    }
+    forget(); // used or declined: do not offer it again
+  });
+});
+
 // Track form interactions and submit events
 $(document).ready(function() {
   // Track when user starts interacting with the form
